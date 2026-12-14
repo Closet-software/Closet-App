@@ -71,6 +71,10 @@ impl Panels {
                             egui::ScrollArea::vertical()
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
+                                    // Folder headers span the whole panel, like
+                                    // the file rows, so they can be clicked
+                                    // anywhere on the row.
+                                    ui.visuals_mut().collapsing_header_frame = true;
                                     file_entry(
                                         ui,
                                         &project.tree,
@@ -209,7 +213,13 @@ fn file_entry(
         } else {
             theme::TEXT
         };
-        let response = ui.selectable_label(is_active, RichText::new(&entry.name).color(color));
+        // A full-width row: the whole panel line opens the file, not just the
+        // file name.
+        let response = ui.add(
+            egui::Button::selectable(is_active, RichText::new(&entry.name).color(color)).min_size(
+                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            ),
+        );
 
         response.context_menu(|ui| {
             file_context_menu(ui, entry, action);

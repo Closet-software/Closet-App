@@ -25,14 +25,19 @@
 //! before `Ctrl+S`).
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use std::path::PathBuf;
 
 /// Something the app can do, triggered from a menu, a button or a shortcut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
     // File
     NewFile,
     NewProject,
     OpenProject,
+    /// Open a project from the recent list.
+    OpenRecent(PathBuf),
+    /// Forget the recent projects.
+    ClearRecent,
     Save,
     SaveAs,
     CloseTab,
@@ -47,6 +52,7 @@ pub enum AppCommand {
     ToggleElements,
     ToggleConsole,
     ToggleFullscreen,
+    CommandPalette,
     // Windows
     About,
     Settings,
@@ -82,6 +88,7 @@ impl Default for Shortcuts {
             .bind("Ctrl+Shift+E", AppCommand::ToggleElements)
             .bind("Ctrl+J", AppCommand::ToggleConsole)
             .bind("F11", AppCommand::ToggleFullscreen)
+            .bind("Ctrl+P", AppCommand::CommandPalette)
             // Windows
             .bind("F1", AppCommand::About)
             .bind("Ctrl+,", AppCommand::Settings)
@@ -120,19 +127,46 @@ impl Shortcuts {
             self.bindings.iter().find_map(|binding| {
                 input
                     .consume_shortcut(&binding.shortcut)
-                    .then_some(binding.command)
+                    .then(|| binding.command.clone())
             })
         })
     }
 
     /// The combination bound to `command`, formatted for the current
-    /// platform (e.g. `"Ctrl+N"` or `"⌘N"`), for menu labels.
+    /// platform (e.g. `"Ctrl + N"` or `"⌘N"`), for menu labels.
     pub fn label(&self, ctx: &egui::Context, command: AppCommand) -> Option<String> {
         self.bindings
             .iter()
             .find(|binding| binding.command == command)
-            .map(|binding| ctx.format_shortcut(&binding.shortcut))
+            .map(|binding| format_shortcut(ctx, &binding.shortcut))
     }
+}
+
+/// Format a shortcut for menus, e.g. `"Ctrl + Shift + E"` or `"Ctrl + ,"`.
+///
+/// egui's own formatter prints the English key name (`"Ctrl+Comma"`); here
+/// punctuation keys are shown as the character they type and the parts are
+/// spaced out.
+pub fn format_shortcut(ctx: &egui::Context, shortcut: &KeyboardShortcut) -> String {
+    let is_mac = ctx.os().is_mac();
+    if is_mac {
+        // Keep egui's compact symbol notation on macOS (`⌘N`, `⇧⌘E`, …).
+        return ctx.format_shortcut(shortcut);
+    }
+
+    let modifiers = shortcut.modifiers;
+    let mut parts = Vec::new();
+    if modifiers.ctrl || modifiers.command {
+        parts.push("Ctrl".to_owned());
+    }
+    if modifiers.alt {
+        parts.push("Alt".to_owned());
+    }
+    if modifiers.shift {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(shortcut.logical_key.symbol_or_name().to_owned());
+    parts.join(" + ")
 }
 
 /// Parse `"Ctrl+Shift+E"` into a [`KeyboardShortcut`].

@@ -1,5 +1,7 @@
 use crate::misc::html_elements::{self, Element as HtmlElement};
 use crate::misc::project_files::Project;
+use crate::settings::Settings as AppSettings;
+use crate::ui::command_palette::{CommandPalette, PaletteAction};
 use crate::ui::editor::Editor;
 use crate::ui::file_dialog::{FileDialog, FileDialogResult};
 use crate::ui::new_project::NewProjectDialog;
@@ -20,20 +22,10 @@ const KEY_PROJECT: &str = "project_root";
 const KEY_PANEL_PROJECT_FILES: &str = "panel_project_files";
 const KEY_PANEL_ELEMENTS: &str = "panel_elements";
 const KEY_PANEL_CONSOLE: &str = "panel_console";
-const KEY_TERMINAL_FONT_SIZE: &str = "terminal_font_size";
+const KEY_RECENT_PROJECTS: &str = "recent_projects";
 
-/// User preferences that persist between runs.
-struct Preferences {
-    terminal_font_size: f32,
-}
-
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            terminal_font_size: 13.0,
-        }
-    }
-}
+/// How many recent projects are remembered.
+const MAX_RECENT_PROJECTS: usize = 10;
 
 /// The element tree of the active tab, re-parsed only when the tab changes.
 #[derive(Default)]
@@ -96,23 +88,6 @@ impl TerminalState {
 
         Some(Self { backend, events })
     }
-
-    /// Type `text` into the shell.
-    fn write(&mut self, text: &str) {
-        self.backend
-            .process_command(egui_term::BackendCommand::Write(text.as_bytes().to_vec()));
-    }
-
-    /// Change the shell's working directory.
-    fn change_dir(&mut self, path: &Path) {
-        let path = path.display();
-        // PowerShell doesn't understand `cd /d`, and `-LiteralPath` keeps
-        // brackets and other wildcard characters in the path literal.
-        #[cfg(target_os = "windows")]
-        self.write(&format!("Set-Location -LiteralPath \"{path}\"\r"));
-        #[cfg(not(target_os = "windows"))]
-        self.write(&format!("cd \"{path}\"\n"));
-    }
 }
 
 #[derive(Default)]
@@ -127,8 +102,18 @@ pub struct MyApp {
     new_project: NewProjectDialog,
     notice: Option<Notice>,
     shortcuts: Shortcuts,
-    preferences: Preferences,
+    settings: AppSettings,
+    /// The settings file needs to be written once the user stops changing it.
+    settings_dirty: bool,
+    /// When the last settings change happened (egui time, in seconds).
+    settings_changed_at: Option<f64>,
+    /// The UI scale has been applied to this run.
+    zoom_applied: bool,
+    /// A UI scale waiting to be applied once the slider is released.
+    pending_zoom: Option<f32>,
     elements: ElementsCache,
+    recent_projects: Vec<PathBuf>,
+    command_palette: CommandPalette,
     /// The terminal running in the command panel, spawned on first use.
     terminal: Option<TerminalState>,
     /// The "Unsaved changes" quit dialog is showing.
@@ -152,10 +137,16 @@ impl eframe::App for MyApp {
         );
         storage.set_string(KEY_PANEL_ELEMENTS, self.panels.elements.to_string());
         storage.set_string(KEY_PANEL_CONSOLE, self.panels.console.to_string());
-        storage.set_string(
-            KEY_TERMINAL_FONT_SIZE,
-            self.preferences.terminal_font_size.to_string(),
-        );
+        // Don't lose a settings change if the app closes before the debounce.
+        if self.settings_dirty {
+            let _ = self.settings.save();
+        }
+        let recent: Vec<String> = self
+            .recent_projects
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        storage.set_string(KEY_RECENT_PROJECTS, recent.join("\n"));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -164,11 +155,20 @@ impl eframe::App for MyApp {
         handle_window_resize(ui.ctx());
         self.handle_quit_request(ui.ctx());
 
+        // Apply the saved UI scale once the egui memory (which also stores a
+        // zoom factor) has been restored. Afterwards Ctrl+scroll zoom is free
+        // to change it again.
+        if !self.zoom_applied {
+            self.zoom_applied = true;
+            ui.ctx().set_zoom_factor(self.settings.appearance.ui_scale);
+        }
+
         let action = self.title_bar.show(
             ui,
             &mut self.windows.about,
             &mut self.panels,
             &self.shortcuts,
+            &self.recent_projects,
             self.project.as_ref().map(|project| project.name.as_str()),
             self.editor.can_save(),
         );
@@ -189,16 +189,23 @@ impl eframe::App for MyApp {
             self.editor.active_path(),
             self.clipboard.as_ref().map(|clipboard| &clipboard.path),
             self.terminal.as_mut().map(|terminal| &mut terminal.backend),
-            self.preferences.terminal_font_size,
+            self.settings.terminal.font_size,
             self.elements.tree.as_ref(),
         );
         if let Some(action) = action {
             self.run_file_action(ui.ctx(), action);
         }
 
-        egui::CentralPanel::default()
+        let auto_save_error = egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(theme::EDITOR_BG))
-            .show(ui, |ui| self.editor.show(ui));
+            .show(ui, |ui| self.editor.show(ui, &self.settings.editor))
+            .inner;
+        if let Some(message) = auto_save_error {
+            self.notice = Some(Notice {
+                title: "Could not save file".to_owned(),
+                message,
+            });
+        }
 
         if let Some(project) = self.new_project.show(ui.ctx()) {
             let index = project.root.join("index.html");
@@ -213,17 +220,66 @@ impl eframe::App for MyApp {
         }
 
         self.windows.about.show(ui);
-        self.windows
-            .settings
-            .show(ui, &mut self.preferences.terminal_font_size);
+        if self.windows.settings.show(ui, &mut self.settings) {
+            self.settings_dirty = true;
+            self.settings_changed_at = Some(ui.input(|i| i.time));
+            // Don't zoom mid-drag: the slider would move under the pointer and
+            // change the value again, over and over.
+            self.pending_zoom = Some(self.settings.appearance.ui_scale);
+        }
+        if let Some(zoom) = self.pending_zoom
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            self.pending_zoom = None;
+            ui.ctx().set_zoom_factor(zoom);
+        }
+        // Write settings.json once the user stops fiddling with a control.
+        if self.settings_dirty {
+            let now = ui.input(|i| i.time);
+            match self.settings_changed_at {
+                Some(changed_at) if now - changed_at < 0.5 => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                _ => {
+                    self.settings_dirty = false;
+                    if let Err(message) = self.settings.save() {
+                        self.notice = Some(Notice {
+                            title: "Could not save settings".to_owned(),
+                            message,
+                        });
+                    }
+                }
+            }
+        }
         self.show_notice(ui.ctx());
         self.show_quit_dialog(ui.ctx());
+
+        // The command palette floats over everything.
+        let files = self
+            .project
+            .as_ref()
+            .map(Project::files)
+            .unwrap_or_default();
+        let root = self.project.as_ref().map(|project| project.root.clone());
+        if let Some(action) =
+            self.command_palette
+                .show(ui.ctx(), &files, root.as_deref(), &self.shortcuts)
+        {
+            match action {
+                PaletteAction::OpenFile(path) => self.editor.open(path),
+                PaletteAction::Run(command) => self.run_command(ui.ctx(), command),
+            }
+        }
 
         // Handle keyboard shortcuts last, so focused text fields get the
         // chance to handle a key first (e.g. Ctrl+W deletes a word while
         // typing, but closes the tab otherwise).
         if let Some(command) = self.shortcuts.command(ui.ctx()) {
             self.run_command(ui.ctx(), command);
+            // The command may change what is drawn (e.g. opening the
+            // command palette); make sure that is repainted right away.
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -232,6 +288,17 @@ impl MyApp {
     /// Create the app, restoring the project and panels from the last run.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::default();
+
+        // User preferences live in settings.json.
+        let (settings, error) = AppSettings::load();
+        app.settings = settings;
+        if let Some(message) = error {
+            app.notice = Some(Notice {
+                title: "Could not load settings".to_owned(),
+                message,
+            });
+        }
+
         let Some(storage) = cc.storage else {
             return app;
         };
@@ -252,10 +319,13 @@ impl MyApp {
         flag(KEY_PANEL_ELEMENTS, &mut app.panels.elements);
         flag(KEY_PANEL_CONSOLE, &mut app.panels.console);
 
-        if let Some(size) = storage.get_string(KEY_TERMINAL_FONT_SIZE)
-            && let Ok(size) = size.parse()
-        {
-            app.preferences.terminal_font_size = size;
+        if let Some(recent) = storage.get_string(KEY_RECENT_PROJECTS) {
+            app.recent_projects = recent
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            app.recent_projects.truncate(MAX_RECENT_PROJECTS);
         }
 
         app
@@ -389,6 +459,18 @@ impl MyApp {
             }
             AppCommand::NewProject => self.new_project.open_dialog(),
             AppCommand::OpenProject => self.open_project(ctx),
+            AppCommand::OpenRecent(root) => match Project::open(root.clone()) {
+                Ok(project) => self.set_project(ctx, project),
+                Err(err) => {
+                    // Forget projects that can't be opened anymore.
+                    self.recent_projects.retain(|path| path != &root);
+                    self.notice = Some(Notice {
+                        title: "Could not open project".to_owned(),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            AppCommand::ClearRecent => self.recent_projects.clear(),
             AppCommand::Save => self.save_active(ctx),
             AppCommand::SaveAs => self.save_active_as(),
             AppCommand::CloseTab => self.editor.close_active(),
@@ -430,6 +512,7 @@ impl MyApp {
                 let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
             }
+            AppCommand::CommandPalette => self.command_palette.toggle(),
             AppCommand::About => self.windows.about.is_open = true,
             AppCommand::Settings => self.windows.settings.is_open = true,
             AppCommand::RestartTerminal => self.terminal = None,
@@ -468,10 +551,17 @@ impl MyApp {
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} — Closet", project.name)));
         self.editor.clear();
         self.clipboard = None;
-        // Keep the terminal in the project folder.
-        if let Some(terminal) = &mut self.terminal {
-            terminal.change_dir(&project.root);
+        // The shell is restarted in the project folder on the next frame:
+        // typing `Set-Location` into the running shell leaves the command
+        // visible in the terminal, and erasing it reliably isn't possible
+        // (PSReadLine/ConPTY redraw the line). A fresh prompt is cleaner.
+        if self.terminal.is_some() {
+            self.terminal = None;
         }
+        // Remember it for the File → Open Recent list.
+        self.recent_projects.retain(|path| path != &project.root);
+        self.recent_projects.insert(0, project.root.clone());
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
         self.project = Some(project);
     }
 

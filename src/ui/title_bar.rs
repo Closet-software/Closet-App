@@ -4,13 +4,14 @@
 //! the OS title bar (drag to move, double-click to maximize).
 
 use crate::ui::panels::Panels;
-use crate::ui::shortcuts::{AppCommand, Shortcuts};
+use crate::ui::shortcuts::{AppCommand, Shortcuts, format_shortcut};
 use crate::ui::theme;
 use crate::ui::windows::About;
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText,
     Sense, Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2,
 };
+use std::path::PathBuf;
 
 const BAR_HEIGHT: f32 = 34.0;
 const CONTROL_WIDTH: f32 = 46.0;
@@ -31,12 +32,14 @@ impl TitleBar {
     ///
     /// `project_name` is shown centered; pass `None` to display the muted
     /// "Untitled" placeholder. `can_save` enables `File → Save`.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         about: &mut About,
         panels: &mut Panels,
         shortcuts: &Shortcuts,
+        recent_projects: &[PathBuf],
         project_name: Option<&str>,
         can_save: bool,
     ) -> Option<AppCommand> {
@@ -65,6 +68,7 @@ impl TitleBar {
                         about,
                         panels,
                         shortcuts,
+                        recent_projects,
                         project_name.is_some(),
                         can_save,
                         &mut action,
@@ -126,6 +130,7 @@ impl TitleBar {
         about: &mut About,
         panels: &mut Panels,
         shortcuts: &Shortcuts,
+        recent_projects: &[PathBuf],
         has_project: bool,
         can_save: bool,
         action: &mut Option<AppCommand>,
@@ -143,7 +148,7 @@ impl TitleBar {
                 about.is_open = true;
                 ui.close();
             }
-            if menu_button(ui, shortcuts, "Settings…", AppCommand::Settings) {
+            if menu_button(ui, shortcuts, "Settings", AppCommand::Settings) {
                 *action = Some(AppCommand::Settings);
                 ui.close();
             }
@@ -182,6 +187,31 @@ impl TitleBar {
                 *action = Some(AppCommand::OpenProject);
                 ui.close();
             }
+            ui.menu_button("Open Recent", |ui| {
+                if recent_projects.is_empty() {
+                    ui.add_enabled(false, Button::new("No recent projects"));
+                } else {
+                    for path in recent_projects {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if ui
+                            .button(name)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            *action = Some(AppCommand::OpenRecent(path.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Clear Recent").clicked() {
+                        *action = Some(AppCommand::ClearRecent);
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             if ui
                 .add_enabled(
@@ -222,7 +252,7 @@ impl TitleBar {
         self.hover_menu(ui, "Edit", |ui| {
             let mut item = |ui: &mut Ui, label: &str, command: AppCommand, key: egui::Key| {
                 let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
-                let text = ui.ctx().format_shortcut(&shortcut);
+                let text = format_shortcut(ui.ctx(), &shortcut);
                 if ui
                     .add_enabled(can_save, Button::new(label).shortcut_text(text))
                     .clicked()
@@ -397,7 +427,9 @@ fn menu_button(ui: &mut Ui, shortcuts: &Shortcuts, text: &str, command: AppComma
         .clicked()
 }
 
-/// A checkbox row that shows the shortcut bound to `command` on the right.
+/// A toggle row that looks like the other menu items: the shortcut for
+/// `command` is right-aligned via `shortcut_text`, and a check mark shows
+/// whether the panel is currently on.
 fn toggle_row(
     ui: &mut Ui,
     shortcuts: &Shortcuts,
@@ -405,16 +437,13 @@ fn toggle_row(
     text: &str,
     command: AppCommand,
 ) {
-    ui.horizontal(|ui| {
-        ui.checkbox(checked, text);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(shortcut_text(ui, shortcuts, command))
-                    .small()
-                    .color(theme::TEXT_MUTED),
-            );
-        });
-    });
+    let mark = if *checked { "✓" } else { "  " };
+    let response = ui.add(
+        Button::new(format!("{mark}  {text}")).shortcut_text(shortcut_text(ui, shortcuts, command)),
+    );
+    if response.clicked() {
+        *checked = !*checked;
+    }
 }
 
 /// The shortcut bound to `command`, formatted for display (empty when unbound).

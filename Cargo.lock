@@ -12,6 +12,8 @@ dependencies = [
  "egui_extras",
  "egui_term",
  "rfd",
+ "serde",
+ "serde_json",
  "syntect",
  "tokio",
 ]

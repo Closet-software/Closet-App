@@ -1,5 +1,6 @@
 mod app;
 mod misc;
+mod settings;
 mod ui;
 use app::MyApp;
 use eframe::egui;

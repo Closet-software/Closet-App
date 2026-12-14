@@ -121,10 +121,11 @@ impl<'a> TerminalView<'a> {
     }
 
     fn focus(self, layout: &Response) -> Self {
-        if self.has_focus {
+        // Only take focus when the terminal is clicked: requesting it every
+        // frame would steal keyboard focus from the rest of the app (e.g. the
+        // editor) while the terminal panel is open.
+        if self.has_focus && (layout.clicked() || layout.drag_started()) {
             layout.request_focus();
-        } else {
-            layout.surrender_focus();
         }
 
         self
@@ -144,9 +145,12 @@ impl<'a> TerminalView<'a> {
         layout: &Response,
         state: &mut TerminalViewState,
     ) -> Self {
-        if !layout.has_focus() || !layout.contains_pointer() {
+        // Keyboard input goes to the focused terminal wherever the pointer
+        // is; mouse input needs the pointer over the terminal.
+        if !layout.has_focus() {
             return self;
         }
+        let contains_pointer = layout.contains_pointer();
 
         let modifiers = layout.ctx.input(|i| i.modifiers);
         let events = layout.ctx.input(|i| i.events.clone());
@@ -165,20 +169,23 @@ impl<'a> TerminalView<'a> {
                         modifiers,
                     ))
                 },
-                egui::Event::MouseWheel { unit, delta, .. } => input_actions
-                    .push(process_mouse_wheel(
+                egui::Event::MouseWheel { unit, delta, .. }
+                    if contains_pointer =>
+                {
+                    input_actions.push(process_mouse_wheel(
                         state,
                         self.font.font_type().size,
                         unit,
                         delta,
-                    )),
+                    ))
+                },
                 egui::Event::PointerButton {
                     button,
                     pressed,
                     modifiers,
                     pos,
                     ..
-                } => input_actions.push(process_button_click(
+                } if contains_pointer => input_actions.push(process_button_click(
                     state,
                     layout,
                     self.backend,
@@ -654,3 +661,4 @@ fn process_mouse_move(
 
     actions
 }
+

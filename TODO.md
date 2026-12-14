@@ -8,14 +8,16 @@ use TODO.md to know what to do, delete and insert in this file what is done and 
 
 
 # next steps I suggest
--open recent projects (a list in the File menu)
--command palette (Ctrl+P) to jump to files and commands
--settings: editor font size, auto-close on/off
--terminal: clickable links (already implemented thanks to egui_term)
 -elements panel: highlight the element under the cursor and jump to it in the editor
 -file menu: open a file without a project
+-palette: show recently opened files first
+-settings: remember the selected settings page between runs
+-settings: add a "reset to defaults" button
+-editor: remember the open tabs between runs
+-terminal: keep the scrollback when switching project (the shell restarts in the new folder today)
 
 # bugs
+
 
 ## growing the terminal panel loses the output above
 what happens: with a lot of output in a small panel, enlarging the panel loses the top of the scrollback.

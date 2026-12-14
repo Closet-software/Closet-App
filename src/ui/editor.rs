@@ -30,6 +30,8 @@ pub struct Editor {
     active: Option<PathBuf>,
     /// Set when the user tries to close a tab with unsaved changes.
     pending_close: Option<PathBuf>,
+    /// When the last edit happened (egui time), for auto save.
+    last_edit: Option<f64>,
 }
 
 impl Default for Editor {
@@ -38,6 +40,7 @@ impl Default for Editor {
             dock_state: DockState::new(Vec::new()),
             active: None,
             pending_close: None,
+            last_edit: None,
         }
     }
 }
@@ -227,10 +230,16 @@ impl Editor {
     }
 
     /// Draw the dock area, or a placeholder when no tabs are open.
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// Returns an error message when auto-saving failed.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &crate::settings::EditorSettings,
+    ) -> Option<String> {
         if self.dock_state.iter_all_tabs().next().is_none() {
             empty_state(ui);
-            return;
+            return None;
         }
 
         let style = Style::from_egui(ui.style().as_ref());
@@ -238,9 +247,15 @@ impl Editor {
             let Editor {
                 dock_state,
                 pending_close,
+                last_edit,
                 ..
             } = self;
-            let mut viewer = EditorTabViewer { pending_close };
+            let mut viewer = EditorTabViewer {
+                pending_close,
+                last_edit,
+                auto_close: settings.auto_close,
+                font_size: settings.font_size,
+            };
             DockArea::new(dock_state)
                 .style(style)
                 .show_add_buttons(false)
@@ -256,6 +271,38 @@ impl Editor {
         }
 
         self.show_discard_dialog(ui);
+
+        // Auto save: shortly after the last edit, write every dirty tab.
+        if settings.auto_save
+            && let Some(changed_at) = self.last_edit
+        {
+            let now = ui.input(|i| i.time);
+            if now - changed_at > 1.0 {
+                self.last_edit = None;
+                return self.save_all_dirty();
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
+
+        None
+    }
+
+    /// Write every dirty tab back to disk. Returns the first error, if any.
+    fn save_all_dirty(&mut self) -> Option<String> {
+        let mut error = None;
+        for (_, tab) in self.dock_state.iter_all_tabs_mut() {
+            if !tab.dirty || tab.error.is_some() {
+                continue;
+            }
+            match std::fs::write(&tab.path, &tab.content) {
+                Ok(()) => tab.dirty = false,
+                Err(err) => {
+                    error.get_or_insert(format!("Could not save {}: {err}", tab.path.display()));
+                }
+            }
+        }
+        error
     }
 
     fn show_discard_dialog(&mut self, ui: &mut egui::Ui) {
@@ -300,6 +347,9 @@ impl Editor {
 
 struct EditorTabViewer<'a> {
     pending_close: &'a mut Option<PathBuf>,
+    last_edit: &'a mut Option<f64>,
+    auto_close: bool,
+    font_size: f32,
 }
 
 impl TabViewer for EditorTabViewer<'_> {
@@ -327,9 +377,11 @@ impl TabViewer for EditorTabViewer<'_> {
 
         let language = language_for(&tab.path);
         let text_id = egui::Id::unique(("editor_text", &tab.path));
-        auto_close(ui, text_id, &mut tab.content, language);
+        if self.auto_close {
+            auto_close(ui, text_id, &mut tab.content, language);
+        }
 
-        let code_theme = egui_extras::syntax_highlighting::CodeTheme::dark(13.0);
+        let code_theme = egui_extras::syntax_highlighting::CodeTheme::dark(self.font_size);
         let syntect_settings = theme::syntect_settings();
         let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
             let mut job = egui_extras::syntax_highlighting::highlight_with(
@@ -359,6 +411,7 @@ impl TabViewer for EditorTabViewer<'_> {
                 if response.changed() {
                     tab.dirty = true;
                     tab.revision += 1;
+                    *self.last_edit = Some(ui.input(|i| i.time));
                 }
             });
     }

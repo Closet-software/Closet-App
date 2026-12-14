@@ -75,6 +75,23 @@ pub struct Project {
 }
 
 impl Project {
+    /// Every file in the project, in tree order.
+    pub fn files(&self) -> Vec<PathBuf> {
+        fn collect(entry: &FileEntries, files: &mut Vec<PathBuf>) {
+            if entry.is_dir {
+                for child in &entry.children {
+                    collect(child, files);
+                }
+            } else {
+                files.push(entry.path.clone());
+            }
+        }
+
+        let mut files = Vec::new();
+        collect(&self.tree, &mut files);
+        files
+    }
+
     /// Open an existing folder as a project.
     pub fn open(path: PathBuf) -> std::io::Result<Self> {
         if !path.is_dir() {
