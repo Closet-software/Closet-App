@@ -1,3 +1,5 @@
+//! Closet is a small website editor built with egui.
+
 mod app;
 mod misc;
 mod settings;
@@ -6,6 +8,7 @@ use app::MyApp;
 use eframe::egui;
 use ui::theme;
 
+/// The name shown in the window title and the About window.
 pub const APP_NAME: &str = "Closet";
 
 fn main() -> eframe::Result {

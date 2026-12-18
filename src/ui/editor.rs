@@ -14,6 +14,9 @@ const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 struct EditorTab {
     path: PathBuf,
     title: String,
+    /// Stable id of this tab's text edit (and its saved state), kept across
+    /// renames so cursor, scroll and undo history survive them.
+    text_id: egui::Id,
     content: String,
     /// Set when the file could not be read; the tab then shows this instead of
     /// an editor.
@@ -32,6 +35,9 @@ pub struct Editor {
     pending_close: Option<PathBuf>,
     /// When the last edit happened (egui time), for auto save.
     last_edit: Option<f64>,
+    /// A cursor jump waiting to be scrolled into view: the tab and the
+    /// character index to center on.
+    pending_scroll: Option<(PathBuf, usize)>,
 }
 
 impl Default for Editor {
@@ -41,6 +47,7 @@ impl Default for Editor {
             active: None,
             pending_close: None,
             last_edit: None,
+            pending_scroll: None,
         }
     }
 }
@@ -51,7 +58,9 @@ impl Editor {
         if let Some(tab_path) = self.dock_state.find_tab_from(|tab| tab.path == path) {
             self.dock_state
                 .set_focused_node_and_surface(tab_path.node_path());
-            let _ = self.dock_state.set_active_tab(tab_path);
+            if let Err(err) = self.dock_state.set_active_tab(tab_path) {
+                eprintln!("Could not focus the open tab: {err}");
+            }
             self.active = Some(path);
             return;
         }
@@ -59,6 +68,7 @@ impl Editor {
         let title = display_name(&path);
         let (content, error) = load_file(&path);
         let tab = EditorTab {
+            text_id: egui::Id::unique(("editor_text", &path)),
             path: path.clone(),
             title,
             content,
@@ -136,14 +146,14 @@ impl Editor {
     }
 
     /// Returns `true` if any tab under `path` (or equal to it) has unsaved changes.
-    pub fn has_dirty_under(&mut self, path: &Path) -> bool {
+    pub fn has_dirty_under(&self, path: &Path) -> bool {
         self.dock_state
             .iter_all_tabs()
             .any(|(_, tab)| tab.dirty && tab.error.is_none() && tab.path.starts_with(path))
     }
 
     /// Returns `true` if any open tab has unsaved changes.
-    pub fn has_dirty(&mut self) -> bool {
+    pub fn has_dirty(&self) -> bool {
         self.dock_state
             .iter_all_tabs()
             .any(|(_, tab)| tab.dirty && tab.error.is_none())
@@ -154,11 +164,83 @@ impl Editor {
         self.dock_state = DockState::new(Vec::new());
         self.active = None;
         self.pending_close = None;
+        self.pending_scroll = None;
     }
 
     /// The path of the tab that is currently active, if any.
     pub fn active_path(&self) -> Option<&Path> {
         self.active.as_deref()
+    }
+
+    /// The paths of all open tabs, in dock order.
+    pub fn tab_paths(&self) -> Vec<PathBuf> {
+        self.dock_state
+            .iter_all_tabs()
+            .map(|(_, tab)| tab.path.clone())
+            .collect()
+    }
+
+    /// The text edit id and content of the active tab.
+    fn active_text(&self) -> Option<(egui::Id, &str)> {
+        let active = self.active.as_deref()?;
+        self.dock_state
+            .iter_all_tabs()
+            .find(|(_, tab)| tab.path == active && tab.error.is_none())
+            .map(|(_, tab)| (tab.text_id, tab.content.as_str()))
+    }
+
+    /// The byte offset of the active tab's text cursor, if any.
+    pub fn active_cursor_byte(&self, ctx: &egui::Context) -> Option<usize> {
+        let (text_id, text) = self.active_text()?;
+        let state = egui::text_edit::TextEditState::load(ctx, text_id)?;
+        let range = state.cursor.char_range()?;
+        let char_index: usize = range.primary.index.into();
+        Some(
+            text.char_indices()
+                .nth(char_index)
+                .map(|(byte, _)| byte)
+                .unwrap_or(text.len()),
+        )
+    }
+
+    /// Move the active tab's cursor to the element starting at `byte`, and
+    /// scroll that line into view.
+    pub fn jump_to_byte(&mut self, ctx: &egui::Context, byte: usize) {
+        let char_index = self.active_text().map(|(_, text)| {
+            text.get(..byte)
+                .map(|prefix| prefix.chars().count())
+                .unwrap_or_else(|| text.chars().count())
+        });
+        if let Some(char_index) = char_index {
+            self.jump_to_char(ctx, char_index);
+        }
+    }
+
+    /// Move the active tab's cursor to `char_index`, focusing the editor and
+    /// scrolling the line into view.
+    fn jump_to_char(&mut self, ctx: &egui::Context, char_index: usize) {
+        let Some(path) = self.active.clone() else {
+            return;
+        };
+        let Some(text_id) = self
+            .dock_state
+            .iter_all_tabs()
+            .find(|(_, tab)| tab.path == path)
+            .map(|(_, tab)| tab.text_id)
+        else {
+            return;
+        };
+        let Some(mut state) = egui::text_edit::TextEditState::load(ctx, text_id) else {
+            return;
+        };
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(char_index),
+            )));
+        state.store(ctx, text_id);
+        ctx.memory_mut(|memory| memory.request_focus(text_id));
+        self.pending_scroll = Some((path, char_index));
     }
 
     /// Whether there is an active, editable tab worth saving.
@@ -219,14 +301,12 @@ impl Editor {
     }
 
     /// The path, text and edit revision of the active tab, if any.
-    pub fn active_content(&mut self) -> Option<(&Path, &str, u64)> {
-        let active = self.active.clone()?;
-        for (_, tab) in self.dock_state.iter_all_tabs_mut() {
-            if tab.path == active && tab.error.is_none() {
-                return Some((&tab.path, &tab.content, tab.revision));
-            }
-        }
-        None
+    pub fn active_content(&self) -> Option<(&Path, &str, u64)> {
+        let active = self.active.as_deref()?;
+        self.dock_state
+            .iter_all_tabs()
+            .find(|(_, tab)| tab.path == active && tab.error.is_none())
+            .map(|(_, tab)| (tab.path.as_path(), tab.content.as_str(), tab.revision))
     }
 
     /// Draw the dock area, or a placeholder when no tabs are open.
@@ -238,36 +318,52 @@ impl Editor {
         settings: &crate::settings::EditorSettings,
     ) -> Option<String> {
         if self.dock_state.iter_all_tabs().next().is_none() {
+            // The last tab may have been closed by the dock itself (its X),
+            // not through `close_active`.
+            self.active = None;
             empty_state(ui);
             return None;
         }
 
-        let style = Style::from_egui(ui.style().as_ref());
+        let mut style = Style::from_egui(ui.style().as_ref());
+        // The editor should fill the central area edge to edge.
+        style.dock_area_padding = None;
+        style.tab.tab_body.inner_margin = egui::Margin::ZERO;
         {
             let Editor {
                 dock_state,
                 pending_close,
                 last_edit,
+                pending_scroll,
                 ..
             } = self;
             let mut viewer = EditorTabViewer {
                 pending_close,
                 last_edit,
+                pending_scroll,
                 auto_close: settings.auto_close,
                 font_size: settings.font_size,
             };
             DockArea::new(dock_state)
                 .style(style)
                 .show_add_buttons(false)
+                .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
         }
 
-        let active = self
+        self.active = self
             .dock_state
             .find_active_focused()
             .map(|(_, tab)| tab.path.clone());
-        if let Some(active) = active {
-            self.active = Some(active);
+
+        // Forget a scroll target whose tab was closed before it was drawn.
+        if let Some((pending, _)) = &self.pending_scroll
+            && !self
+                .dock_state
+                .iter_all_tabs()
+                .any(|(_, tab)| &tab.path == pending)
+        {
+            self.pending_scroll = None;
         }
 
         self.show_discard_dialog(ui);
@@ -324,11 +420,13 @@ impl Editor {
                 ui.label(format!("\"{}\" has unsaved changes.", display_name(&path)));
                 ui.label("Discard them and close the tab?");
                 ui.add_space(8.0);
+                let enter = crate::ui::confirm_with_enter(ui);
+                let escape = crate::ui::cancel_with_escape(ui);
                 ui.horizontal(|ui| {
-                    if ui.button("Discard").clicked() {
+                    if ui.button("Discard").clicked() || enter {
                         discard = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Cancel").clicked() || escape {
                         cancel = true;
                     }
                 });
@@ -348,6 +446,7 @@ impl Editor {
 struct EditorTabViewer<'a> {
     pending_close: &'a mut Option<PathBuf>,
     last_edit: &'a mut Option<f64>,
+    pending_scroll: &'a mut Option<(PathBuf, usize)>,
     auto_close: bool,
     font_size: f32,
 }
@@ -368,6 +467,13 @@ impl TabViewer for EditorTabViewer<'_> {
         RichText::new(text).color(theme::TEXT).into()
     }
 
+    /// The editor scrolls itself. `egui_dock` would otherwise wrap every tab
+    /// in its own `ScrollArea`, where the available size is unbounded and the
+    /// editor can't tell how much room it actually has.
+    fn scroll_bars(&self, _tab: &Self::Tab) -> [bool; 2] {
+        [false, false]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         if let Some(error) = &tab.error {
             ui.add_space(8.0);
@@ -376,7 +482,7 @@ impl TabViewer for EditorTabViewer<'_> {
         }
 
         let language = language_for(&tab.path);
-        let text_id = egui::Id::unique(("editor_text", &tab.path));
+        let text_id = tab.text_id;
         if self.auto_close {
             auto_close(ui, text_id, &mut tab.content, language);
         }
@@ -396,24 +502,56 @@ impl TabViewer for EditorTabViewer<'_> {
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut tab.content)
-                        .id(text_id)
-                        .layouter(&mut layouter)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(30)
-                        .margin(egui::Margin::same(8)),
-                );
-                if response.changed() {
-                    tab.dirty = true;
-                    tab.revision += 1;
-                    *self.last_edit = Some(ui.input(|i| i.time));
-                }
+        // The text edit is at least as tall as the visible area, so the whole
+        // central panel is clickable. This is measured before the scroll area:
+        // inside it the available height is unbounded.
+        let row_height =
+            ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(self.font_size)));
+        let available = ui.available_size();
+        let rows = ((available.y - 16.0) / row_height).floor().max(1.0) as usize;
+
+        // A jump from the elements panel centers the target line.
+        let scroll_to_line = self
+            .pending_scroll
+            .as_ref()
+            .filter(|(path, _)| path == &tab.path)
+            .map(|(_, char_index)| {
+                tab.content
+                    .chars()
+                    .take(*char_index)
+                    .filter(|character| *character == '\n')
+                    .count()
             });
+
+        // Stable id per tab: egui memory (persisted by eframe) keeps each
+        // tab's scroll position between runs, across renames too.
+        let mut scroll_area = egui::ScrollArea::vertical()
+            .id_salt(("editor_scroll", tab.text_id))
+            .auto_shrink([false, false]);
+        if let Some(line) = scroll_to_line {
+            let offset = (line as f32 * row_height - available.y / 2.0).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(offset);
+        }
+        scroll_area.show(ui, |ui| {
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut tab.content)
+                    .id(text_id)
+                    .layouter(&mut layouter)
+                    .code_editor()
+                    .desired_width(available.x)
+                    .min_size(available)
+                    .desired_rows(rows)
+                    .frame(editor_frame(ui.visuals())),
+            );
+            if response.changed() {
+                tab.dirty = true;
+                tab.revision += 1;
+                *self.last_edit = Some(ui.input(|i| i.time));
+            }
+        });
+        if scroll_to_line.is_some() {
+            *self.pending_scroll = None;
+        }
     }
 
     fn on_close(&mut self, tab: &mut Self::Tab) -> OnCloseResponse {
@@ -424,6 +562,18 @@ impl TabViewer for EditorTabViewer<'_> {
             OnCloseResponse::Close
         }
     }
+}
+
+/// The frame of the editor's text area.
+///
+/// egui outlines a focused text edit with [`egui::Visuals::selection`]'s
+/// stroke; the editor fills the whole main panel, so that outline would draw a
+/// border around it whenever it has focus. Passing an explicit frame keeps the
+/// padding and background while dropping the border.
+fn editor_frame(visuals: &egui::Visuals) -> egui::Frame {
+    egui::Frame::default()
+        .fill(visuals.text_edit_bg_color())
+        .inner_margin(egui::Margin::same(8))
 }
 
 fn load_file(path: &Path) -> (String, Option<String>) {
@@ -610,6 +760,7 @@ mod tests {
 
     fn tab(path: &str) -> EditorTab {
         EditorTab {
+            text_id: egui::Id::unique(("editor_text", Path::new(path))),
             path: PathBuf::from(path),
             title: display_name(Path::new(path)),
             content: String::new(),
@@ -617,6 +768,13 @@ mod tests {
             dirty: false,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn editor_frame_has_no_border() {
+        let frame = editor_frame(&egui::Visuals::dark());
+        assert_eq!(frame.stroke, egui::Stroke::NONE);
+        assert_eq!(frame.inner_margin, egui::Margin::same(8));
     }
 
     #[test]
@@ -645,6 +803,47 @@ mod tests {
             editor.active,
             Some(PathBuf::from(r"C:\proj\app\index.html"))
         );
+    }
+
+    #[test]
+    fn rename_keeps_the_tab_state_id() {
+        let mut editor = Editor::default();
+        let before = tab(r"C:\proj\src\index.html");
+        let text_id = before.text_id;
+        editor.dock_state.push_to_focused_leaf(before);
+
+        editor.rename_path(Path::new(r"C:\proj\src"), Path::new(r"C:\proj\app"));
+
+        let after = editor
+            .dock_state
+            .iter_all_tabs()
+            .map(|(_, tab)| tab)
+            .next()
+            .expect("the tab is still open");
+        assert_eq!(after.path, PathBuf::from(r"C:\proj\app\index.html"));
+        // Cursor, scroll and undo history live under this id.
+        assert_eq!(after.text_id, text_id);
+    }
+
+    #[test]
+    fn closing_the_last_tab_clears_the_active_path() {
+        let mut editor = Editor::default();
+        editor.dock_state.push_to_focused_leaf(tab("index.html"));
+        editor.active = Some(PathBuf::from("index.html"));
+
+        let tab_path = editor
+            .dock_state
+            .find_tab_from(|_| true)
+            .expect("the tab exists");
+        editor.dock_state.remove_tab(tab_path);
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            editor.show(ui, &crate::settings::EditorSettings::default());
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(editor.active, None);
     }
 
     #[test]

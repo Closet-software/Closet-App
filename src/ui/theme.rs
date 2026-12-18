@@ -136,15 +136,6 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// The terminal's colors, matched to the app palette so the command panel
-/// blends into the rest of the UI.
-pub fn terminal_theme() -> egui_term::TerminalTheme {
-    let mut palette = egui_term::ColorPalette::default();
-    palette.background = hex(PANEL_BG);
-    palette.foreground = hex(TEXT);
-    egui_term::TerminalTheme::new(Box::new(palette))
-}
-
 /// Syntax highlighting settings for the editor.
 ///
 /// `egui_extras` uses the `base16-mocha.dark` entry of the theme set for its
@@ -184,7 +175,7 @@ fn closet_syntect_theme() -> syntect::highlighting::Theme {
     let scope = |selector: &str, color: Color32, font_style: FontStyle| ThemeItem {
         scope: selector
             .parse::<ScopeSelectors>()
-            .expect("valid scope selector"),
+            .expect("every selector passed here is a literal valid scope selector"),
         style: StyleModifier {
             foreground: Some(color_of(color)),
             background: None,
@@ -239,8 +230,4 @@ fn closet_syntect_theme() -> syntect::highlighting::Theme {
             ),
         ],
     }
-}
-
-fn hex(color: Color32) -> String {
-    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
 }

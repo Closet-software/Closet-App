@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::misc::project_files::Project;
 use crate::ui::theme;
-use eframe::egui::{self, Button, Key, RichText, TextEdit};
+use eframe::egui::{self, Button, RichText, TextEdit};
 
 /// State for the in-app "New Project" dialog.
 #[derive(Default)]
@@ -37,7 +37,6 @@ impl NewProjectDialog {
 
         let mut open = true;
         let mut close = false;
-        let mut submit = false;
         let mut created = None;
 
         let viewport = ctx.viewport_rect();
@@ -51,6 +50,9 @@ impl NewProjectDialog {
             .default_pos(viewport.center())
             .pivot(egui::Align2::CENTER_CENTER)
             .show(ctx, |ui| {
+                // Read Escape before the text fields, so it cancels the dialog
+                // no matter which field has focus.
+                let escape = crate::ui::cancel_with_escape(ui);
                 egui::Grid::new("new_project_fields")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -66,8 +68,6 @@ impl NewProjectDialog {
                             name_response.request_focus();
                             self.focus_name = false;
                         }
-                        submit =
-                            name_response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.end_row();
 
                         ui.label("Location");
@@ -90,17 +90,19 @@ impl NewProjectDialog {
                     ui.label(RichText::new(error).color(theme::DANGER));
                 }
 
+                let enter = crate::ui::confirm_with_enter(ui);
+
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     let border = egui::Stroke::new(1.0, theme::BORDER);
-                    if ui.add(Button::new("Cancel").stroke(border)).clicked() {
+                    if ui.add(Button::new("Cancel").stroke(border)).clicked() || escape {
                         close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(Button::new("Create Project").stroke(border))
                             .clicked()
-                            || submit
+                            || enter
                         {
                             self.error = None;
                             match self.create() {

@@ -34,6 +34,8 @@ pub enum AppCommand {
     NewFile,
     NewProject,
     OpenProject,
+    /// Open a single file, with or without a project.
+    OpenFile,
     /// Open a project from the recent list.
     OpenRecent(PathBuf),
     /// Forget the recent projects.
@@ -50,14 +52,11 @@ pub enum AppCommand {
     // View
     ToggleProjectFiles,
     ToggleElements,
-    ToggleConsole,
     ToggleFullscreen,
     CommandPalette,
     // Windows
     About,
     Settings,
-    // The terminal
-    RestartTerminal,
 }
 
 /// All keyboard bindings, parsed once at startup.
@@ -86,7 +85,6 @@ impl Default for Shortcuts {
             // View
             .bind("Ctrl+B", AppCommand::ToggleProjectFiles)
             .bind("Ctrl+Shift+E", AppCommand::ToggleElements)
-            .bind("Ctrl+J", AppCommand::ToggleConsole)
             .bind("F11", AppCommand::ToggleFullscreen)
             .bind("Ctrl+P", AppCommand::CommandPalette)
             // Windows
@@ -134,10 +132,10 @@ impl Shortcuts {
 
     /// The combination bound to `command`, formatted for the current
     /// platform (e.g. `"Ctrl + N"` or `"⌘N"`), for menu labels.
-    pub fn label(&self, ctx: &egui::Context, command: AppCommand) -> Option<String> {
+    pub fn label(&self, ctx: &egui::Context, command: &AppCommand) -> Option<String> {
         self.bindings
             .iter()
-            .find(|binding| binding.command == command)
+            .find(|binding| &binding.command == command)
             .map(|binding| format_shortcut(ctx, &binding.shortcut))
     }
 }

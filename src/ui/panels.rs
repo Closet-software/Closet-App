@@ -4,11 +4,21 @@ use crate::ui::theme;
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
 
-/// Visibility of the three dockable panels around the editor area.
+const MIN_PANEL_WIDTH: f32 = 150.0;
+const DEFAULT_PANEL_WIDTH: f32 = 220.0;
+const MAX_PANEL_WIDTH: f32 = 400.0;
+/// Space the side panels must leave for the editor.
+const MIN_EDITOR_WIDTH: f32 = 320.0;
+
+/// Visibility of the dockable panels around the editor area.
 pub struct Panels {
     pub project_files: bool,
     pub elements: bool,
-    pub console: bool,
+    /// The element span selected last frame, so the tree only expands and
+    /// scrolls when the selection moves.
+    last_selected: Option<std::ops::Range<usize>>,
+    /// Tag-name filter of the elements tree.
+    elements_filter: String,
 }
 
 impl Default for Panels {
@@ -16,7 +26,8 @@ impl Default for Panels {
         Self {
             project_files: true,
             elements: true,
-            console: false,
+            last_selected: None,
+            elements_filter: String::new(),
         }
     }
 }
@@ -37,29 +48,43 @@ pub enum FileTreeAction {
     Delete { path: PathBuf },
 }
 
+/// Something a panel asked the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelAction {
+    File(FileTreeAction),
+    /// Move the editor cursor to the element starting at this byte offset.
+    JumpToElement(usize),
+}
+
 impl Panels {
     /// Draw the panels. Returns the action the user requested, if any.
     ///
     /// `active` is the file currently shown in the editor; it is highlighted in
     /// the project tree. `cut_path` is the item currently marked as cut, if any.
-    #[allow(clippy::too_many_arguments)]
+    /// `selected_element` is the span of the element containing the editor
+    /// cursor, highlighted in the elements tree.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         project: Option<&Project>,
         active: Option<&Path>,
         cut_path: Option<&PathBuf>,
-        terminal: Option<&mut egui_term::TerminalBackend>,
-        terminal_font_size: f32,
         elements: Option<&Element>,
-    ) -> Option<FileTreeAction> {
+        selected_element: Option<&std::ops::Range<usize>>,
+    ) -> Option<PanelAction> {
         let mut action = None;
+        let mut jump = None;
+        let selection_changed = self.last_selected.as_ref() != selected_element;
+        self.last_selected = selected_element.cloned();
+        let max_panel_width =
+            panel_max_width(ui.available_width(), self.project_files && self.elements);
 
         if self.project_files {
             egui::Panel::left("project_files_panel")
                 .resizable(true)
-                .default_size(220.0)
-                .min_size(150.0)
+                .default_size(DEFAULT_PANEL_WIDTH)
+                .min_size(MIN_PANEL_WIDTH)
+                .max_size(max_panel_width)
                 .show_separator_line(false)
                 .frame(panel_frame())
                 .show(ui, |ui| {
@@ -98,20 +123,54 @@ impl Panels {
         if self.elements {
             egui::Panel::right("elements_panel")
                 .resizable(true)
-                .default_size(220.0)
-                .min_size(150.0)
+                .default_size(DEFAULT_PANEL_WIDTH)
+                .min_size(MIN_PANEL_WIDTH)
+                .max_size(max_panel_width)
                 .show_separator_line(false)
                 .frame(panel_frame())
                 .show(ui, |ui| {
                     panel_heading(ui, "ELEMENTS");
                     ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        // Leave room for the clear button when it is shown.
+                        let clear_width = if self.elements_filter.is_empty() {
+                            0.0
+                        } else {
+                            ui.spacing().item_spacing.x + 22.0
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.elements_filter)
+                                .hint_text("Filter tags…")
+                                .desired_width((ui.available_width() - clear_width).max(60.0)),
+                        );
+                        if !self.elements_filter.is_empty() && ui.small_button("✕").clicked() {
+                            self.elements_filter.clear();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let filter = self.elements_filter.trim().to_lowercase();
                     match elements {
                         Some(root) => {
                             egui::ScrollArea::vertical()
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    for child in &root.children {
-                                        element_node(ui, child);
+                                    let any = root
+                                        .children
+                                        .iter()
+                                        .any(|child| element_matches(child, &filter));
+                                    if filter.is_empty() || any {
+                                        for child in &root.children {
+                                            element_node(
+                                                ui,
+                                                child,
+                                                selected_element,
+                                                selection_changed,
+                                                &filter,
+                                                &mut jump,
+                                            );
+                                        }
+                                    } else {
+                                        empty_state(ui, "No matching elements");
                                     }
                                 });
                         }
@@ -124,30 +183,21 @@ impl Panels {
                 });
         }
 
-        if self.console {
-            egui::Panel::bottom("command_prompt_panel")
-                .resizable(true)
-                .default_size(200.0)
-                .min_size(90.0)
-                .show_separator_line(false)
-                .frame(panel_frame())
-                .show(ui, |ui| {
-                    if let Some(terminal) = terminal {
-                        let size = ui.available_size();
-                        let view = egui_term::TerminalView::new(ui, terminal)
-                            .set_focus(true)
-                            .set_size(size)
-                            .set_theme(theme::terminal_theme())
-                            .set_font(egui_term::TerminalFont::new(egui_term::FontSettings {
-                                font_type: egui::FontId::monospace(terminal_font_size),
-                            }));
-                        ui.add(view);
-                    }
-                });
+        if let Some(byte) = jump {
+            return Some(PanelAction::JumpToElement(byte));
         }
-
-        action
+        action.map(PanelAction::File)
     }
+}
+
+/// The widest either sidebar may get while leaving room for the editor.
+///
+/// With both sidebars visible, the space left after reserving the editor is
+/// split between them. With only one visible, it may use the whole budget.
+fn panel_max_width(available_width: f32, both_visible: bool) -> f32 {
+    let budget = (available_width - MIN_EDITOR_WIDTH).max(0.0);
+    let allowed = if both_visible { budget / 2.0 } else { budget };
+    allowed.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
 }
 
 fn panel_frame() -> egui::Frame {
@@ -186,20 +236,33 @@ fn file_entry(
         } else {
             theme::TEXT
         };
+
+        if entry.children.is_empty() {
+            // Nothing to expand: draw a plain row (context menu included) so
+            // no empty body can be opened below it. Once the folder has
+            // contents the refreshed tree turns it back into a header.
+            ui.horizontal(|ui| {
+                // Line the name up with the text of sibling headers.
+                ui.add_space(ui.spacing().indent);
+                let response = ui.add(
+                    egui::Label::new(RichText::new(&entry.name).color(color))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
+                response.context_menu(|ui| {
+                    folder_context_menu(ui, entry, is_root, action);
+                });
+            });
+            return;
+        }
+
         let response = egui::CollapsingHeader::new(RichText::new(&entry.name).color(color))
             .id_salt(&entry.path)
             .default_open(default_open)
+            .wrap_mode(egui::TextWrapMode::Truncate)
             .show(ui, |ui| {
-                if entry.children.is_empty() {
-                    ui.label(
-                        RichText::new("Empty folder")
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                } else {
-                    for child in &entry.children {
-                        file_entry(ui, child, false, root, active, cut_path, action);
-                    }
+                for child in &entry.children {
+                    file_entry(ui, child, false, root, active, cut_path, action);
                 }
             });
 
@@ -214,11 +277,14 @@ fn file_entry(
             theme::TEXT
         };
         // A full-width row: the whole panel line opens the file, not just the
-        // file name.
+        // file name. Long names are clipped instead of wrapping to a new line.
         let response = ui.add(
-            egui::Button::selectable(is_active, RichText::new(&entry.name).color(color)).min_size(
-                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
-            ),
+            egui::Button::selectable(is_active, RichText::new(&entry.name).color(color))
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .min_size(egui::vec2(
+                    ui.available_width(),
+                    ui.spacing().interact_size.y,
+                )),
         );
 
         response.context_menu(|ui| {
@@ -405,18 +471,116 @@ fn empty_state(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).color(theme::TEXT));
 }
 
+/// Whether `element` or one of its descendants has a tag containing
+/// `needle` (lowercase; parser tags are already lowercase).
+fn element_matches(element: &Element, needle: &str) -> bool {
+    element.tag.contains(needle)
+        || element
+            .children
+            .iter()
+            .any(|child| element_matches(child, needle))
+}
+
 /// Draw one node of the HTML element tree.
-fn element_node(ui: &mut egui::Ui, element: &Element) {
-    let label = RichText::new(&element.tag).monospace().color(theme::TEXT);
-    if element.children.is_empty() {
-        ui.label(label);
+///
+/// The element under the editor cursor is highlighted; clicking a node asks
+/// the app to move the cursor there. `force_open` expands and scrolls to the
+/// selection only when it just moved, so the user can still collapse or
+/// scroll the tree freely. `filter` hides nodes whose tag (and descendants)
+/// don't match it.
+fn element_node(
+    ui: &mut egui::Ui,
+    element: &Element,
+    selected: Option<&std::ops::Range<usize>>,
+    force_open: bool,
+    filter: &str,
+    jump: &mut Option<usize>,
+) {
+    if !filter.is_empty() && !element_matches(element, filter) {
+        return;
+    }
+
+    let is_selected = selected.is_some_and(|span| span == &element.span);
+    let contains_selected = selected
+        .is_some_and(|span| element.span.start <= span.start && span.end <= element.span.end);
+    let color = if is_selected {
+        theme::ACCENT
     } else {
-        egui::CollapsingHeader::new(label)
+        theme::TEXT
+    };
+    let label = RichText::new(&element.tag).monospace().color(color);
+
+    if element.children.is_empty() {
+        let response = ui.add(
+            egui::Label::new(label)
+                .truncate()
+                .sense(egui::Sense::click()),
+        );
+        if response.clicked() {
+            *jump = Some(element.span.start);
+        }
+        if is_selected && force_open {
+            response.scroll_to_me(Some(egui::Align::Center));
+        }
+    } else {
+        let mut header = egui::CollapsingHeader::new(label)
             .default_open(false)
-            .show(ui, |ui| {
-                for child in &element.children {
-                    element_node(ui, child);
-                }
-            });
+            .wrap_mode(egui::TextWrapMode::Truncate);
+        let has_matching_child = !filter.is_empty()
+            && element
+                .children
+                .iter()
+                .any(|child| element_matches(child, filter));
+        if (force_open && contains_selected) || has_matching_child {
+            header = header.open(Some(true));
+        }
+        let response = header.show(ui, |ui| {
+            for child in &element.children {
+                element_node(ui, child, selected, force_open, filter, jump);
+            }
+        });
+        if response.header_response.clicked() {
+            *jump = Some(element.span.start);
+        }
+        if is_selected && force_open {
+            response
+                .header_response
+                .scroll_to_me(Some(egui::Align::Center));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn element_filter_keeps_matches_and_their_ancestors() {
+        let tree = crate::misc::html_elements::parse(
+            "<html><body><div><p>x</p></div><span>y</span></body></html>",
+        );
+        let html = &tree.children[0];
+
+        // A matching tag keeps itself.
+        assert!(element_matches(html, "htm"));
+        // A matching descendant keeps its ancestors.
+        assert!(element_matches(html, "p"));
+        // Unrelated branches are pruned.
+        assert!(!element_matches(&html.children[0].children[0], "span"));
+        assert!(!element_matches(html, "table"));
+        // An empty filter matches everything.
+        assert!(element_matches(html, ""));
+    }
+
+    #[test]
+    fn panel_width_cap_leaves_room_for_the_editor() {
+        // Minimum window width: both panels share the spare width equally.
+        assert_eq!(panel_max_width(760.0, true), 220.0);
+        // Wide window: each panel stops at the fixed cap.
+        assert_eq!(panel_max_width(1280.0, true), MAX_PANEL_WIDTH);
+        // Only one panel visible: it may use the whole spare width.
+        assert_eq!(panel_max_width(1280.0, false), MAX_PANEL_WIDTH);
+        // Never shrink below the minimum panel size.
+        assert_eq!(panel_max_width(400.0, true), MIN_PANEL_WIDTH);
     }
 }

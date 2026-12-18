@@ -8,13 +8,13 @@ use crate::ui::shortcuts::{AppCommand, Shortcuts, format_shortcut};
 use crate::ui::theme;
 use crate::ui::windows::About;
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Margin, Response, RichText,
-    Sense, Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2,
+    self, Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Margin, Response, Sense,
+    Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2,
 };
 use std::path::PathBuf;
 
-const BAR_HEIGHT: f32 = 34.0;
-const CONTROL_WIDTH: f32 = 46.0;
+pub(crate) const BAR_HEIGHT: f32 = 34.0;
+pub(crate) const CONTROL_WIDTH: f32 = 46.0;
 const CONTROL_HEIGHT: f32 = BAR_HEIGHT;
 
 /// The top bar of the main window.
@@ -32,7 +32,10 @@ impl TitleBar {
     ///
     /// `project_name` is shown centered; pass `None` to display the muted
     /// "Untitled" placeholder. `can_save` enables `File → Save`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the title bar needs the app's UI state handles to draw its menus"
+    )]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -74,7 +77,7 @@ impl TitleBar {
                         &mut action,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.right(ui, panels, &mut action);
+                        self.right(ui);
                     });
                 });
 
@@ -123,7 +126,10 @@ impl TitleBar {
             .text(bar_rect.center(), Align2::CENTER_CENTER, text, font, color);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the menu bar needs the app's UI state handles to draw its menus"
+    )]
     fn left(
         &mut self,
         ui: &mut Ui,
@@ -185,6 +191,10 @@ impl TitleBar {
             }
             if menu_button(ui, shortcuts, "Open Project…", AppCommand::OpenProject) {
                 *action = Some(AppCommand::OpenProject);
+                ui.close();
+            }
+            if ui.button("Open File…").clicked() {
+                *action = Some(AppCommand::OpenFile);
                 ui.close();
             }
             ui.menu_button("Open Recent", |ui| {
@@ -284,13 +294,6 @@ impl TitleBar {
                 "Elements",
                 AppCommand::ToggleElements,
             );
-            toggle_row(
-                ui,
-                shortcuts,
-                &mut panels.console,
-                "Command Prompt",
-                AppCommand::ToggleConsole,
-            );
             //ui.separator();
             // if menu_button(ui, shortcuts, "Fullscreen", AppCommand::ToggleFullscreen) {
             //     *action = Some(AppCommand::ToggleFullscreen);
@@ -342,7 +345,7 @@ impl TitleBar {
         }
     }
 
-    fn right(&mut self, ui: &mut Ui, panels: &mut Panels, action: &mut Option<AppCommand>) {
+    fn right(&mut self, ui: &mut Ui) {
         let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
 
         // Window controls, laid out right-to-left (close is right-most).
@@ -367,45 +370,11 @@ impl TitleBar {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }
         }
-
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.add_space(4.0);
-        v_separator(ui);
-        ui.add_space(4.0);
-
-        let color = if panels.console {
-            theme::ACCENT
-        } else {
-            theme::TEXT_MUTED
-        };
-        let prompt_button = ui
-            .add(Button::new(
-                RichText::new(">_").monospace().size(12.0).color(color),
-            ))
-            .on_hover_text("Toggle command prompt");
-        if prompt_button.clicked() {
-            panels.console = !panels.console;
-        }
-
-        // Restart the shell in the command panel.
-        if panels.console {
-            let restart = ui
-                .add(Button::new(
-                    RichText::new("↻")
-                        .monospace()
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                ))
-                .on_hover_text("Restart the terminal");
-            if restart.clicked() {
-                *action = Some(AppCommand::RestartTerminal);
-            }
-        }
     }
 }
 
 /// Make menu buttons blend into the bar (background only on hover/open).
-fn flat_bar_style(ui: &mut Ui) {
+pub(crate) fn flat_bar_style(ui: &mut Ui) {
     let widgets = &mut ui.style_mut().visuals.widgets;
     for widget in [
         &mut widgets.inactive,
@@ -437,10 +406,40 @@ fn toggle_row(
     text: &str,
     command: AppCommand,
 ) {
-    let mark = if *checked { "✓" } else { "  " };
+    // Keep the leading gutter in the layout at all times and never wrap, so
+    // showing the check mark cannot resize or reflow the menu row.
+    const GUTTER: &str = "    ";
     let response = ui.add(
-        Button::new(format!("{mark}  {text}")).shortcut_text(shortcut_text(ui, shortcuts, command)),
+        Button::new(format!("{GUTTER}{text}"))
+            .shortcut_text(shortcut_text(ui, shortcuts, command))
+            .wrap_mode(egui::TextWrapMode::Extend),
     );
+
+    if *checked {
+        // Paint the check mark instead of using a text glyph, whose font
+        // metrics could still change the row height.
+        let center = pos2(
+            response.rect.left() + ui.spacing().button_padding.x + 4.0,
+            response.rect.center().y,
+        );
+        let stroke = Stroke::new(1.5, theme::TEXT);
+        let painter = ui.painter();
+        painter.line_segment(
+            [
+                pos2(center.x - 3.0, center.y),
+                pos2(center.x - 0.5, center.y + 2.5),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                pos2(center.x - 0.5, center.y + 2.5),
+                pos2(center.x + 3.5, center.y - 3.0),
+            ],
+            stroke,
+        );
+    }
+
     if response.clicked() {
         *checked = !*checked;
     }
@@ -448,20 +447,11 @@ fn toggle_row(
 
 /// The shortcut bound to `command`, formatted for display (empty when unbound).
 fn shortcut_text(ui: &Ui, shortcuts: &Shortcuts, command: AppCommand) -> String {
-    shortcuts.label(ui.ctx(), command).unwrap_or_default()
-}
-
-fn v_separator(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
-    let x = rect.center().x;
-    ui.painter().line_segment(
-        [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
-        Stroke::new(1.0, theme::BORDER),
-    );
+    shortcuts.label(ui.ctx(), &command).unwrap_or_default()
 }
 
 #[derive(Clone, Copy)]
-enum WindowIcon {
+pub(crate) enum WindowIcon {
     Minimize,
     Maximize,
     Restore,
@@ -469,7 +459,7 @@ enum WindowIcon {
 }
 
 /// A flat caption button, Zed/VSCode style.
-fn window_control(ui: &mut Ui, icon: WindowIcon, danger: bool) -> Response {
+pub(crate) fn window_control(ui: &mut Ui, icon: WindowIcon, danger: bool) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(CONTROL_WIDTH, CONTROL_HEIGHT), Sense::click());
 

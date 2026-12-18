@@ -83,7 +83,6 @@ impl FileDialog {
         }
 
         let mut close = false;
-        let mut confirm = false;
         let mut result = None;
 
         let title = match self.kind {
@@ -137,14 +136,16 @@ impl FileDialog {
                         .small(),
                     );
                     ui.add_space(10.0);
+                    let enter = crate::ui::confirm_with_enter(ui);
+                    let escape = crate::ui::cancel_with_escape(ui);
                     ui.horizontal(|ui| {
-                        if ui.button("Delete").clicked() {
+                        if ui.button("Delete").clicked() || enter {
                             result = Some(FileDialogResult::Delete {
                                 path: self.from.clone(),
                             });
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("Cancel").clicked() || escape {
                             close = true;
                         }
                     });
@@ -156,14 +157,15 @@ impl FileDialog {
                     } else {
                         "about".to_owned()
                     };
-                    let response = ui.add(
+                    // Read Escape before drawing the text field, so it cancels
+                    // the prompt no matter which widget has focus.
+                    let escape = crate::ui::cancel_with_escape(ui);
+                    ui.add(
                         egui::TextEdit::singleline(&mut self.name)
                             .hint_text(hint)
                             .desired_width(340.0),
                     );
-                    if response.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        confirm = true;
-                    }
+                    let enter = crate::ui::confirm_with_enter(ui);
 
                     if let Some(error) = &self.error {
                         ui.add_space(6.0);
@@ -172,9 +174,8 @@ impl FileDialog {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let create = ui.button("Create").clicked() || confirm;
+                        let create = ui.button("Create").clicked() || enter;
                         if create {
-                            confirm = false;
                             if self.kind == FileDialogKind::Rename {
                                 let new_name = self.name.trim().to_string();
                                 match validate_name(&new_name) {
@@ -228,7 +229,7 @@ impl FileDialog {
                                 close = true;
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("Cancel").clicked() || escape {
                             close = true;
                         }
                     });
